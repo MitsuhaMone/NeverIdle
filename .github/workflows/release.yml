@@ -1,37 +1,130 @@
-name: release
+name: Build and Release
+
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to auto-generate build-YYYYMMDD-<short-sha>)"
+        required: false
+        type: string
   push:
     tags:
-      - 'v*'
-      - '[0-9]*'
+      - "v*"
+      - "[0-9]*"
+
 permissions:
   contents: write
+
 jobs:
-  release:
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            asset: NeverIdle-linux-amd64
+            experimental: false
+          - goos: linux
+            goarch: arm64
+            asset: NeverIdle-linux-arm64
+            experimental: false
+          - goos: windows
+            goarch: amd64
+            asset: NeverIdle-windows-amd64.exe
+            experimental: false
+          - goos: windows
+            goarch: arm64
+            asset: NeverIdle-windows-arm64.exe
+            experimental: true
+    # Windows/arm64 is best-effort: its failure must not block the other targets.
+    continue-on-error: ${{ matrix.experimental }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 [pinned by action-pin]
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7 [pinned by action-pin]
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Build binaries
+
+      - name: Build binary
         env:
-          CGO_ENABLED: '0'
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
         run: |
-          # Linux amd64
-          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o NeverIdle-linux-amd64 main.go
-          # Linux arm64
-          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -buildid=" -o NeverIdle-linux-arm64 main.go
-          # Windows amd64
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o NeverIdle-windows-amd64.exe main.go
-      - name: Create Release and Upload Assets
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3 [pinned by action-pin]
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.asset }}" .
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          files: |
-            NeverIdle-linux-amd64
-            NeverIdle-linux-arm64
-            NeverIdle-windows-amd64.exe
-          generate_release_notes: true
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="build-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG"
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          ls -lh
+          sha256sum NeverIdle-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          NOTES="Automated build of NeverIdle from commit ${GITHUB_SHA} (fork of layou233/NeverIdle).
+
+          Binaries:
+          - NeverIdle-linux-amd64
+          - NeverIdle-linux-arm64
+          - NeverIdle-windows-amd64.exe
+          - NeverIdle-windows-arm64.exe (best-effort)
+
+          Verify downloads with SHA256SUMS.txt."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "NeverIdle $TAG" \
+              --notes "$NOTES"
+          fi
+          gh release view "$TAG" --json url,tagName,assets \
+            --jq '{url, tagName, assets: [.assets[].name]}'
